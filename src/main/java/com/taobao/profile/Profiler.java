@@ -34,6 +34,14 @@ public class Profiler {
 
 	private final static int size = 65535;
 	/**
+	 * 缓存当前线程对应的采样槽位,避免每次进入方法都竞争全局数组锁
+	 */
+	private static final ThreadLocal<Integer> currentThreadIndex = new ThreadLocal<Integer>();
+	/**
+	 * 缓存当前线程的性能数据对象
+	 */
+	private static final ThreadLocal<ThreadData> currentThreadData = new ThreadLocal<ThreadData>();
+	/**
 	 * 线程数组
 	 */
 	public static ThreadData[] threadProfile = new ThreadData[size];
@@ -42,6 +50,49 @@ public class Profiler {
 	 * 记录慢日志的数组
 	 */
 	public static SlowQueryData[] slowQueryProfile = new SlowQueryData[size];
+
+	/**
+	 * 获取当前线程已存在的性能数据对象
+	 * 
+	 * @param threadIndex
+	 * @return
+	 */
+	private static ThreadData getThreadDataIfPresent(int threadIndex) {
+		Integer cachedIndex = currentThreadIndex.get();
+		ThreadData thrData = currentThreadData.get();
+		if (cachedIndex != null && cachedIndex.intValue() == threadIndex && thrData != null) {
+			return thrData;
+		}
+		thrData = threadProfile[threadIndex];
+		if (thrData != null) {
+			currentThreadIndex.set(threadIndex);
+			currentThreadData.set(thrData);
+		}
+		return thrData;
+	}
+
+	/**
+	 * 获取当前线程的性能数据对象,如不存在则初始化
+	 * 
+	 * @param threadIndex
+	 * @return
+	 */
+	private static ThreadData getOrCreateThreadData(int threadIndex) {
+		ThreadData thrData = getThreadDataIfPresent(threadIndex);
+		if (thrData != null) {
+			return thrData;
+		}
+		synchronized (threadProfile) {
+			thrData = threadProfile[threadIndex];
+			if (thrData == null) {
+				thrData = new ThreadData();
+				threadProfile[threadIndex] = thrData;
+			}
+		}
+		currentThreadIndex.set(threadIndex);
+		currentThreadData.set(thrData);
+		return thrData;
+	}
 
 	/**
 	 * 方法开始时调用,采集开始时间
@@ -53,7 +104,7 @@ public class Profiler {
 			return;
 		}
 		long threadId = Thread.currentThread().getId();
-		if (threadId >= size) {
+		if (threadId < 0 || threadId >= size) {
 			return;
 		}
 
@@ -64,18 +115,16 @@ public class Profiler {
 			startTime = System.currentTimeMillis();
 		}
 		try {
-			ThreadData thrData = threadProfile[(int) threadId];
-			if (thrData == null) {
-				thrData = new ThreadData();
-				threadProfile[(int) threadId] = thrData;
+			int threadIndex = (int) threadId;
+			ThreadData thrData = getOrCreateThreadData(threadIndex);
+			synchronized (thrData) {
+				long[] frameData = new long[3];
+				frameData[0] = methodId;
+				frameData[1] = thrData.stackNum;
+				frameData[2] = startTime;
+				thrData.stackFrame.push(frameData);
+				thrData.stackNum++;
 			}
-
-			long[] frameData = new long[3];
-			frameData[0] = methodId;
-			frameData[1] = thrData.stackNum;
-			frameData[2] = startTime;
-			thrData.stackFrame.push(frameData);
-			thrData.stackNum++;
 		} catch (Exception e) {
 			e.printStackTrace();
 		}
@@ -91,7 +140,7 @@ public class Profiler {
 			return;
 		}
 		long threadId = Thread.currentThread().getId();
-		if (threadId >= size) {
+		if (threadId < 0 || threadId >= size) {
 			return;
 		}
 
@@ -102,32 +151,39 @@ public class Profiler {
 			endTime = System.currentTimeMillis();
 		}
 		try {
-			ThreadData thrData = threadProfile[(int) threadId];
-			if (thrData == null || thrData.stackNum <= 0 || thrData.stackFrame.size() == 0) {
-				// 没有执行start,直接执行end/可能是异步停止导致的
+			int threadIndex = (int) threadId;
+			ThreadData thrData = getThreadDataIfPresent(threadIndex);
+			if (thrData == null) {
 				return;
 			}
-			// 栈太深则抛弃部分数据
-			if (thrData.profileData.size() > 20000) {
+			
+			synchronized (thrData) {
+				if (thrData.stackNum <= 0 || thrData.stackFrame.size() == 0) {
+					// 没有执行start,直接执行end/可能是异步停止导致的
+					return;
+				}
+				// 栈太深则抛弃部分数据
+				if (thrData.profileData.size() > 20000) {
+					thrData.stackNum--;
+					thrData.stackFrame.pop();
+					return;
+				}
 				thrData.stackNum--;
-				thrData.stackFrame.pop();
-				return;
-			}
-			thrData.stackNum--;
-			long[] frameData = thrData.stackFrame.pop();
-			long id = frameData[0];
-			if (methodId != id) {
-				return;
-			}
-			long useTime = endTime - frameData[2];
-			if (Manager.isNeedNanoTime()) {
-				if (useTime > 500000) {
+				long[] frameData = thrData.stackFrame.pop();
+				long id = frameData[0];
+				if (methodId != id) {
+					return;
+				}
+				long useTime = endTime - frameData[2];
+				if (Manager.isNeedNanoTime()) {
+					if (useTime > 500000) {
+						frameData[2] = useTime;
+						thrData.profileData.push(frameData);
+					}
+				} else if (useTime > 1) {
 					frameData[2] = useTime;
 					thrData.profileData.push(frameData);
 				}
-			} else if (useTime > 1) {
-				frameData[2] = useTime;
-				thrData.profileData.push(frameData);
 			}
 		} catch (Exception e) {
 			e.printStackTrace();
@@ -135,20 +191,28 @@ public class Profiler {
 	}
 
 	public static void clearData() {
-		for (int index = 0; index < threadProfile.length; index++) {
-			ThreadData profilerData = threadProfile[index];
-			if (profilerData == null) {
-				continue;
+		synchronized (threadProfile) {
+			for (int index = 0; index < threadProfile.length; index++) {
+				ThreadData profilerData = threadProfile[index];
+				if (profilerData == null) {
+					continue;
+				}
+				synchronized (profilerData) {
+					profilerData.clear();
+				}
 			}
-			profilerData.clear();
 		}
 
-		for (int index = 0; index < slowQueryProfile.length; index++) {
-			SlowQueryData profilerData = slowQueryProfile[index];
-			if (profilerData == null) {
-				continue;
+		synchronized (slowQueryProfile) {
+			for (int index = 0; index < slowQueryProfile.length; index++) {
+				SlowQueryData profilerData = slowQueryProfile[index];
+				if (profilerData == null) {
+					continue;
+				}
+				synchronized (profilerData) {
+					profilerData.clear();
+				}
 			}
-			profilerData.clear();
 		}
 	}
 
@@ -163,7 +227,7 @@ public class Profiler {
 			return -1;
 		}
 		long threadId = Thread.currentThread().getId();
-		if (threadId >= size) {
+		if (threadId < 0 || threadId >= size) {
 			return -1;
 		}
 		return threadId;
@@ -189,12 +253,15 @@ public class Profiler {
 	 * @return
 	 */
 	private static SlowQueryData getThreadData(long threadId){
-		SlowQueryData thrData = slowQueryProfile[(int) threadId];
-		if (thrData == null) {
-			thrData = new SlowQueryData();
-			slowQueryProfile[(int) threadId] = thrData;
+		int threadIndex = (int) threadId;
+		synchronized (slowQueryProfile) {
+			SlowQueryData thrData = slowQueryProfile[threadIndex];
+			if (thrData == null) {
+				thrData = new SlowQueryData();
+				slowQueryProfile[threadIndex] = thrData;
+			}
+			return thrData;
 		}
-		return thrData;
 	}
 
 	/**
@@ -224,15 +291,17 @@ public class Profiler {
 		if(thrData==null){
 			return null;
 		}
-		// 栈太深则抛弃部分数据
-		if (thrData.profileData.size() > 20000) {
+		synchronized (thrData) {
+			// 栈太深则抛弃部分数据
+			if (thrData.profileData.size() > 20000) {
+				thrData.stackNum--;
+				thrData.stackFrame.pop();
+				return null;
+			}
 			thrData.stackNum--;
-			thrData.stackFrame.pop();
-			return null;
+			Object[] frameData = thrData.stackFrame.pop();
+			return frameData;
 		}
-		thrData.stackNum--;
-		Object[] frameData = thrData.stackFrame.pop();
-		return frameData;
 	}
 
 	/**
@@ -257,15 +326,17 @@ public class Profiler {
 		try {
 			SlowQueryData thrData = getThreadData(threadId);
 
-			Object[] frameData = new Object[6];
-			frameData[0] = thrData.stackNum;
-			frameData[1] = startTime;
-			frameData[2] = host;
-			frameData[3] = port;
-			frameData[4] = db;
-			frameData[5] = sql;
-			thrData.stackFrame.push(frameData);
-			thrData.stackNum++;
+			synchronized (thrData) {
+				Object[] frameData = new Object[6];
+				frameData[0] = thrData.stackNum;
+				frameData[1] = startTime;
+				frameData[2] = host;
+				frameData[3] = port;
+				frameData[4] = db;
+				frameData[5] = sql;
+				thrData.stackFrame.push(frameData);
+				thrData.stackNum++;
+			}
 		} catch (Exception e) {
 			e.printStackTrace();
 		}
@@ -293,6 +364,11 @@ public class Profiler {
 			return ;
 		}
 
+		long useTime = endTime - (Long) frameData[1];
+		if(!isNeedRecord(useTime)){
+			return;
+		}
+
 		RecordSlowQuery record = new RecordSlowQuery();
 		Map<String, String> map = new HashMap<String, String>();
 
@@ -301,7 +377,7 @@ public class Profiler {
 		map.put("db", (String) frameData[4]);
 		map.put("sql", (String) frameData[5]);
 		record.setRequestDesc(map);
-		record.setUseTime(endTime - (Long) frameData[1]);
+		record.setUseTime(useTime);
 		record.setType("MYSQL");
 
 		StringBuilder sb = new StringBuilder();
@@ -310,11 +386,10 @@ public class Profiler {
 		sb.append(frameData[3].toString());
 		sb.append((String) frameData[4]);
 
-		if(!isNeedRecord(record.getUseTime())){
-			return;
-		}
 		map.put("nanoTime", Manager.isNeedNanoTime() + "");
 
-		thrData.profileData.push(record);
+		synchronized (thrData) {
+			thrData.profileData.push(record);
+		}
 	}
 }
